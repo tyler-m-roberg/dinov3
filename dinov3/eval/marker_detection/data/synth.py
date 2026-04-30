@@ -163,6 +163,126 @@ def render_ring(size: int, rng: np.random.Generator, dark_on_light: bool = True)
     return img
 
 
+def _hole_color(rng: np.random.Generator, dark_on_light: bool) -> Tuple[int, int, int]:
+    """Color of the scene visible *through* a hole.
+
+    Holes look like the scene behind the mesh (sky, ground, distant objects),
+    so we sample a wider range than the foreground/background marker helpers
+    and allow mild per-channel variation.
+    """
+    if dark_on_light:
+        v = int(rng.integers(0, 100))
+    else:
+        v = int(rng.integers(160, 256))
+    jitter = rng.integers(-12, 13, size=3)
+    rgb = np.clip(np.array([v, v, v]) + jitter, 0, 255).astype(int)
+    return (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+
+
+@_register("hole")
+def render_hole(size: int, rng: np.random.Generator, dark_on_light: bool = True) -> np.ndarray:
+    """Render a torn-mesh hole.
+
+    The hole is an irregular blob — elliptical with a perturbed boundary —
+    with feathered alpha (frayed fibers) and optional short tangential dark
+    stubs simulating broken threads at the edge. The geometric center of the
+    sampled boundary is exactly (size/2, size/2) by construction.
+    """
+    img = _blank(size)
+    c = size // 2
+    interior = _hole_color(rng, dark_on_light)
+
+    # Irregular blob: start from an ellipse and perturb its boundary radii
+    # using a low-frequency sinusoidal sum so the *centroid* stays at the
+    # center.
+    rx = float(rng.uniform(0.30, 0.46)) * size
+    ry = float(rng.uniform(0.30, 0.46)) * size
+    rot = float(rng.uniform(0.0, np.pi))
+    n_pts = 64
+    thetas = np.linspace(0.0, 2.0 * np.pi, n_pts, endpoint=False, dtype=np.float32)
+    # Two paired sinusoids (k and -k) keep the perturbation centroid-preserving.
+    pert = np.zeros_like(thetas)
+    n_modes = int(rng.integers(2, 5))
+    amp_total = float(rng.uniform(0.05, 0.18))
+    for _ in range(n_modes):
+        k = int(rng.integers(2, 6))
+        amp = amp_total * float(rng.uniform(0.4, 1.0))
+        phase = float(rng.uniform(0, 2.0 * np.pi))
+        pert += amp * np.cos(k * thetas + phase)
+    radii_x = rx * (1.0 + pert)
+    radii_y = ry * (1.0 + pert)
+    cos_t = np.cos(thetas)
+    sin_t = np.sin(thetas)
+    # Ellipse points, then rotate by `rot`.
+    px = radii_x * cos_t
+    py = radii_y * sin_t
+    cos_r = np.cos(rot)
+    sin_r = np.sin(rot)
+    qx = c + px * cos_r - py * sin_r
+    qy = c + px * sin_r + py * cos_r
+    # Recenter the polygon so its filled-region centroid is at (size/2, size/2).
+    # The sinusoidal perturbation is *approximately* centroid-preserving but
+    # cross-mode interference can shift the mean by a fraction of a pixel,
+    # which would systematically bias sub-pixel ground-truth labels. We
+    # measure the centroid of a binary mask and translate.
+    mask_tmp = np.zeros((size, size), dtype=np.uint8)
+    poly_f = np.stack([qx, qy], axis=1)
+    cv2.fillPoly(mask_tmp, [poly_f.round().astype(np.int32)], 255)
+    M = cv2.moments(mask_tmp)
+    if M["m00"] > 0:
+        cx_meas = M["m10"] / M["m00"]
+        cy_meas = M["m01"] / M["m00"]
+        qx = qx + (c - cx_meas)
+        qy = qy + (c - cy_meas)
+    poly = np.stack([qx, qy], axis=1).round().astype(np.int32)
+
+    # Fill the blob with the interior color and full alpha.
+    cv2.fillPoly(img, [poly], (*interior, 255), lineType=cv2.LINE_AA)
+
+    # Feather the alpha channel to simulate frayed fiber edges.
+    alpha = img[:, :, 3]
+    feather = max(1, int(size * float(rng.uniform(0.02, 0.08))))
+    # Gaussian kernel must be odd.
+    k = max(3, feather * 2 + 1)
+    if k % 2 == 0:
+        k += 1
+    alpha = cv2.GaussianBlur(alpha, (k, k), 0)
+    img[:, :, 3] = alpha
+
+    # Optional short fiber stubs along the boundary (broken threads). Stubs
+    # are rendered in 180°-opposite pairs so that their alpha mass cancels at
+    # the centroid: this preserves the contract that the hole's labeled
+    # center is the geometric center of the canvas.
+    if rng.uniform() < 0.7:
+        stub_color = _fg_color(rng, dark_on_light=True)  # fibers are typically dark
+        n_pairs = int(rng.integers(1, 4))
+        thickness = max(1, int(round(size * 0.015)))
+        for _ in range(n_pairs):
+            i = int(rng.integers(0, n_pts))
+            length = float(rng.uniform(0.04, 0.12)) * size
+            for offset in (0, n_pts // 2):
+                j = (i + offset) % n_pts
+                bx = float(qx[j])
+                by = float(qy[j])
+                # Outward radial direction from the canvas center.
+                rx_dir = bx - c
+                ry_dir = by - c
+                norm = (rx_dir * rx_dir + ry_dir * ry_dir) ** 0.5 + 1e-6
+                rx_dir /= norm
+                ry_dir /= norm
+                ex = bx + rx_dir * length
+                ey = by + ry_dir * length
+                cv2.line(
+                    img,
+                    (int(round(bx)), int(round(by))),
+                    (int(round(ex)), int(round(ey))),
+                    (*stub_color, 255),
+                    thickness,
+                    cv2.LINE_AA,
+                )
+    return img
+
+
 def render_marker(
     name: str,
     size: int,

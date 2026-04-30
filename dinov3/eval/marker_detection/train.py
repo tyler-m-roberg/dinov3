@@ -233,11 +233,45 @@ def main(argv=None):
     parser.add_argument("--iters", type=int, default=30000)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument(
+        "--primitives",
+        default=None,
+        help=(
+            "Comma-separated list of marker primitives to render. "
+            "Defaults to the full primitive set in MarkerDetectionConfig. "
+            "Use e.g. '--primitives hole' to train a hole-only detector, "
+            "or '--primitives plus,cross' for corner-marker-only training."
+        ),
+    )
+    parser.add_argument(
+        "--marker-size-min",
+        type=int,
+        default=None,
+        help="Override the lower bound of marker_size_px (in pixels).",
+    )
+    parser.add_argument(
+        "--marker-size-max",
+        type=int,
+        default=None,
+        help="Override the upper bound of marker_size_px (in pixels).",
+    )
+    parser.add_argument(
+        "--markers-per-image-min",
+        type=int,
+        default=None,
+        help="Override the lower bound of markers_per_image.",
+    )
+    parser.add_argument(
+        "--markers-per-image-max",
+        type=int,
+        default=None,
+        help="Override the upper bound of markers_per_image.",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-    cfg = MarkerDetectionConfig(
+    cfg_kwargs = dict(
         backbone_name=args.backbone,
         backbone_pretrained=not args.no_pretrained,
         background_dir=args.background_dir,
@@ -247,6 +281,23 @@ def main(argv=None):
         lr=args.lr,
         num_workers=args.num_workers,
     )
+    if args.primitives is not None:
+        prims = [p.strip() for p in args.primitives.split(",") if p.strip()]
+        from dinov3.eval.marker_detection.data.synth import PRIMITIVES
+        unknown = [p for p in prims if p not in PRIMITIVES]
+        if unknown:
+            raise SystemExit(
+                f"Unknown primitive(s): {unknown}. Known: {sorted(PRIMITIVES)}"
+            )
+        cfg_kwargs["primitive_types"] = prims
+    default_cfg = MarkerDetectionConfig()
+    size_min = args.marker_size_min if args.marker_size_min is not None else default_cfg.marker_size_px[0]
+    size_max = args.marker_size_max if args.marker_size_max is not None else default_cfg.marker_size_px[1]
+    cfg_kwargs["marker_size_px"] = (size_min, size_max)
+    n_min = args.markers_per_image_min if args.markers_per_image_min is not None else default_cfg.markers_per_image[0]
+    n_max = args.markers_per_image_max if args.markers_per_image_max is not None else default_cfg.markers_per_image[1]
+    cfg_kwargs["markers_per_image"] = (n_min, n_max)
+    cfg = MarkerDetectionConfig(**cfg_kwargs)
     ckpt = train(cfg, args.output_dir, resume=args.resume)
     print(f"Saved checkpoint: {ckpt}")
 
