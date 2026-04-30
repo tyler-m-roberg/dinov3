@@ -29,6 +29,38 @@ def test_render_each_primitive(name: str) -> None:
     assert img[..., 3].max() > 0, "Marker has empty alpha channel"
 
 
+def test_hole_renderer_centroid_aligned_to_canvas_center() -> None:
+    """The hole renderer must keep its alpha-mass centroid at the canvas
+    center used by the rest of the pipeline; otherwise sub-pixel
+    ground-truth labels are systematically biased.
+
+    All primitives in this module place their center at pixel index
+    ``size // 2`` (the same convention used by ``_place_markers`` when
+    pasting onto a background). cv2 image moments report centroids at
+    pixel-index coordinates, so the expected centroid is ``size // 2``.
+    """
+    size = 128
+    expected = size // 2  # 64 for size=128 — matches the renderer convention
+    drifts_x = []
+    drifts_y = []
+    for seed in range(30):
+        rng = np.random.default_rng(seed)
+        img = render_marker("hole", size=size, rng=rng)
+        alpha = img[..., 3].astype(np.float32)
+        if alpha.sum() <= 0:
+            continue
+        ys, xs = np.indices(alpha.shape, dtype=np.float32)
+        cx = float((alpha * xs).sum() / alpha.sum())
+        cy = float((alpha * ys).sum() / alpha.sum())
+        drifts_x.append(cx - expected)
+        drifts_y.append(cy - expected)
+    # Per-sample drift < 1.5 px; aggregate drift sub-half-pixel.
+    assert max(abs(d) for d in drifts_x) < 1.5, drifts_x
+    assert max(abs(d) for d in drifts_y) < 1.5, drifts_y
+    assert abs(np.mean(drifts_x)) < 0.4
+    assert abs(np.mean(drifts_y)) < 0.4
+
+
 def test_target_construction_centers_to_correct_cell() -> None:
     centers = np.array([[64.0, 32.0], [96.0, 96.0]], dtype=np.float32)
     hm, off, mask = build_targets(centers, image_size=128, output_stride=8, sigma=1.0)
